@@ -131,12 +131,5 @@ public class AprilTag1 {
 
 
     
-    public void loop(){
-        pinpoint.update();
-        Pose2D pos = pinpoint.getPosition();
-        double x = pos.getX(DistanceUnit.MM);
-        double y = pos.getY(DistanceUnit.MM);
-        double heading = pos.getHeading(AngleUnit.DEGREES);
-    }
-}
+    
 
