@@ -1,0 +1,549 @@
+
+package org.firstinspires.ftc.teamcode.mechanisms;
+
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.CRServo;
+import com.qualcomm.robotcore.hardware.PIDFCoefficients;
+
+import com.qualcomm.robotcore.util.Range;
+
+import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
+
+@TeleOp(name = "AprilTag Mecanum TeleOp")
+public class aprilTagAutoAlignmentMecanumDrivetrain extends OpMode {
+
+    private final AprilTag1 aprilTag1 = new AprilTag1();
+    private final MecanumDrive drive = new MecanumDrive();
+
+    // MECHANISMS
+    private DcMotor intake;
+    private CRServo transferServo1;
+    private CRServo transferServo2;
+    private DcMotorEx flywheel;
+
+    private boolean flywheelEnabled = false;
+
+    private static final double INTAKE_POWER = 0.8;
+    private static final double TRANSFER_POWER = 0.8;
+
+    // APRILTAG AUTO-ALIGNMENT
+    private static final double ANGLE_TOLERANCE = 0.3;
+    private static final boolean CAMERA_FACES_BACKWARD = true;
+
+    // FASTER ALIGNMENT SETTINGS
+    private static final double ALIGNMENT_KP = 0.004;
+    private static final double ALIGNMENT_KD = -0.0001;
+    private static final double MAX_ALIGNMENT_POWER = 0.55;
+
+    // FLYWHEEL PIDF VALUES
+    private static final double FLYWHEEL_P = 10.0;
+    private static final double FLYWHEEL_I = 0.0;
+    private static final double FLYWHEEL_D = 1.0;
+    private static final double FLYWHEEL_F = 12.87;
+
+    // FLYWHEEL DISTANCE CALIBRATION
+    private static final double MIN_DISTANCE = 110.0;
+    private static final double MAX_DISTANCE = 130.0;
+
+    private static final double MIN_FLYWHEEL_SPEED = 1400.0;
+    private static final double MAX_FLYWHEEL_SPEED = 1410.0;
+
+    private double flywheelTargetVelocity = MIN_FLYWHEEL_SPEED;
+    private double actualFlywheelVelocity = 0;
+
+    private double currentDistance = 0;
+    private boolean tagDetected = false;
+
+    // ALIGNMENT PD
+    private double kP = ALIGNMENT_KP;
+    private double kD = ALIGNMENT_KD;
+
+    private double error = 0;
+    private double lastError = 0;
+    private double lastTime = 0;
+
+    // DRIVE
+    private double forward;
+    private double strafe;
+    private double rotate;
+
+    // MECHANISM TELEMETRY
+    private double intakePower = 0;
+    private double transferPower = 0;
+
+    // DISTANCE RANGE RUMBLE
+    private boolean previousDistanceInRange = false;
+    private boolean distanceInRange = false;
+
+    // PD TUNING
+    private final double[] stepSizes = {
+            1.0,
+            0.1,
+            0.01,
+            0.001,
+            0.0001
+    };
+
+    private int stepIndex = 2;
+
+    //---------------- INITIALIZATION ----------------
+
+    @Override
+    public void init() {
+
+        aprilTag1.init(hardwareMap, telemetry);
+
+        drive.init(hardwareMap);
+
+        intake = hardwareMap.get(
+                DcMotor.class,
+                "intake"
+        );
+
+        transferServo1 = hardwareMap.get(
+                CRServo.class,
+                "transfer_servo_1"
+        );
+
+        transferServo2 = hardwareMap.get(
+                CRServo.class,
+                "transfer_servo_2"
+        );
+
+        flywheel = hardwareMap.get(
+                DcMotorEx.class,
+                "flywheel"
+        );
+
+        // MOTOR DIRECTIONS
+
+        intake.setDirection(DcMotor.Direction.FORWARD);
+
+        flywheel.setDirection(DcMotor.Direction.FORWARD);
+
+        transferServo1.setDirection(
+                DcMotorSimple.Direction.FORWARD
+        );
+
+        transferServo2.setDirection(
+                DcMotorSimple.Direction.REVERSE
+        );
+
+        // ZERO POWER BEHAVIOR
+
+        intake.setZeroPowerBehavior(
+                DcMotor.ZeroPowerBehavior.BRAKE
+        );
+
+        flywheel.setZeroPowerBehavior(
+                DcMotor.ZeroPowerBehavior.FLOAT
+        );
+
+        // FLYWHEEL SETUP
+
+        flywheel.setMode(
+                DcMotor.RunMode.RUN_USING_ENCODER
+        );
+
+        PIDFCoefficients flywheelPIDF =
+                new PIDFCoefficients(
+                        FLYWHEEL_P,
+                        FLYWHEEL_I,
+                        FLYWHEEL_D,
+                        FLYWHEEL_F
+                );
+
+        flywheel.setPIDFCoefficients(
+                DcMotor.RunMode.RUN_USING_ENCODER,
+                flywheelPIDF
+        );
+
+        telemetry.addLine("Robot Initialized");
+        telemetry.addLine("Drive: Robot-Centric Mecanum");
+        telemetry.addLine("AprilTag: Any Valid Cluster");
+        telemetry.addLine("Flywheel: Distance-Based Calibration");
+        telemetry.addData("Alignment P", kP);
+        telemetry.addData("Alignment D", kD);
+        telemetry.addData("Maximum Alignment Power", MAX_ALIGNMENT_POWER);
+
+        telemetry.update();
+    }
+
+    //---------------- START ----------------
+
+    @Override
+    public void start() {
+
+        resetRuntime();
+
+        lastTime = getRuntime();
+
+        lastError = 0;
+
+        previousDistanceInRange = false;
+    }
+
+    //---------------- MAIN LOOP ----------------
+
+    @Override
+    public void loop() {
+
+        //---------------- DRIVE INPUTS ----------------
+
+        forward = -gamepad1.left_stick_y;
+        strafe = gamepad1.left_stick_x;
+        rotate = gamepad1.right_stick_x;
+
+        //---------------- APRILTAG DETECTION ----------------
+
+        aprilTag1.update();
+
+        AprilTagClusterDetection targetCluster =
+                aprilTag1.getBestCluster();
+
+        boolean clusterExists = targetCluster != null;
+
+        boolean poseExists =
+                clusterExists &&
+                        targetCluster.ftcPose != null;
+
+        boolean alignmentAvailable = poseExists;
+
+        boolean alignmentRequested =
+                gamepad1.left_trigger > 0.3;
+
+        tagDetected = false;
+
+        //---------------- DISTANCE MEASUREMENT ----------------
+
+        if (poseExists) {
+
+            currentDistance = targetCluster.ftcPose.range;
+
+            tagDetected = true;
+        }
+
+        //---------------- DISTANCE RANGE RUMBLE ----------------
+
+        distanceInRange =
+                tagDetected &&
+                        currentDistance >= MIN_DISTANCE &&
+                        currentDistance <= MAX_DISTANCE;
+
+        if (distanceInRange && !previousDistanceInRange) {
+
+            gamepad1.rumble(500);
+        }
+
+        previousDistanceInRange = distanceInRange;
+
+        //---------------- PD TIME ----------------
+
+        double currentTime = getRuntime();
+
+        double dt = currentTime - lastTime;
+
+        //---------------- FASTER AUTO ALIGNMENT ----------------
+
+        String alignmentMethod = "MANUAL";
+
+        if (alignmentRequested && alignmentAvailable) {
+
+            alignmentMethod = "FASTER CLUSTER CENTER ALIGNMENT";
+
+            error = targetCluster.ftcPose.bearing;
+
+            // Rear-facing camera correction
+            if (CAMERA_FACES_BACKWARD) {
+                error = -error;
+            }
+
+            if (Math.abs(error) <= ANGLE_TOLERANCE) {
+
+                rotate = 0;
+
+                lastError = error;
+
+            } else {
+
+                double pTerm = error * kP;
+
+                double dTerm = 0;
+
+                if (dt > 0.001) {
+
+                    dTerm =
+                            ((error - lastError) / dt) * kD;
+                }
+
+                rotate = Range.clip(
+                        pTerm + dTerm,
+                        -MAX_ALIGNMENT_POWER,
+                        MAX_ALIGNMENT_POWER
+                );
+
+                lastError = error;
+            }
+
+        } else {
+
+            rotate = gamepad1.right_stick_x;
+
+            error = 0;
+            lastError = 0;
+
+            if (alignmentRequested) {
+                alignmentMethod = "NO VALID CLUSTER POSE";
+            }
+        }
+
+        lastTime = currentTime;
+
+        //---------------- ROBOT-CENTRIC MECANUM DRIVE ----------------
+
+        drive.drive(
+                forward,
+                strafe,
+                rotate
+        );
+
+        //---------------- INTAKE ----------------
+
+        intakePower = 0;
+
+        if (gamepad1.right_bumper) {
+
+            intakePower = INTAKE_POWER;
+
+        } else if (gamepad1.left_bumper) {
+
+            intakePower = -INTAKE_POWER;
+        }
+
+        intake.setPower(intakePower);
+
+        //---------------- TRANSFER SERVOS ----------------
+
+        transferPower = 0;
+
+        if (gamepad1.a) {
+
+            transferPower = TRANSFER_POWER;
+
+        } else if (gamepad1.x) {
+
+            transferPower = -TRANSFER_POWER;
+        }
+
+        transferServo1.setPower(transferPower);
+        transferServo2.setPower(transferPower);
+
+        //---------------- AUTOMATIC FLYWHEEL SPEED ----------------
+
+        if (tagDetected) {
+
+            flywheelTargetVelocity =
+                    calculateFlywheelSpeed(currentDistance);
+        }
+
+        //---------------- FLYWHEEL TOGGLE ----------------
+
+        if (gamepad1.yWasPressed()) {
+
+            flywheelEnabled = !flywheelEnabled;
+        }
+
+        if (flywheelEnabled) {
+
+            flywheel.setVelocity(flywheelTargetVelocity);
+
+        } else {
+
+            flywheel.setVelocity(0);
+        }
+
+        actualFlywheelVelocity = flywheel.getVelocity();
+
+        //---------------- PD TUNING ----------------
+
+        if (gamepad1.bWasPressed()) {
+
+            stepIndex =
+                    (stepIndex + 1) % stepSizes.length;
+        }
+
+        if (gamepad1.dpadLeftWasPressed()) {
+
+            kP -= stepSizes[stepIndex];
+        }
+
+        if (gamepad1.dpadRightWasPressed()) {
+
+            kP += stepSizes[stepIndex];
+        }
+
+        if (gamepad1.dpadUpWasPressed()) {
+
+            kD += stepSizes[stepIndex];
+        }
+
+        if (gamepad1.dpadDownWasPressed()) {
+
+            kD -= stepSizes[stepIndex];
+        }
+
+        //---------------- TELEMETRY ----------------
+
+        telemetry.addLine("======= DRIVE =======");
+
+        telemetry.addData("Drive Mode", "ROBOT-CENTRIC");
+        telemetry.addData("Forward", "%.2f", forward);
+        telemetry.addData("Strafe", "%.2f", strafe);
+        telemetry.addData("Rotation", "%.2f", rotate);
+
+        telemetry.addLine("======= CAMERA STATUS =======");
+
+        aprilTag1.displayCameraTelemetry();
+
+        telemetry.addData("Cluster Exists", clusterExists);
+        telemetry.addData("Pose Exists", poseExists);
+        telemetry.addData("Alignment Available", alignmentAvailable);
+        telemetry.addData("Alignment Requested", alignmentRequested);
+        telemetry.addData("Alignment Method", alignmentMethod);
+
+        if (poseExists) {
+
+            aprilTag1.displayDetectionTelemetry(targetCluster);
+
+            telemetry.addData(
+                    "AprilTag Distance",
+                    "%.2f cm",
+                    currentDistance
+            );
+
+            telemetry.addData(
+                    "AprilTag Bearing",
+                    "%.2f degrees",
+                    targetCluster.ftcPose.bearing
+            );
+
+        } else {
+
+            telemetry.addLine("NO VALID CLUSTER DETECTED");
+            telemetry.addData("AprilTag Distance", "Unavailable");
+        }
+
+        telemetry.addLine("======= ALL VISIBLE CLUSTERS =======");
+
+        aprilTag1.displayAllClusterTelemetry();
+
+        telemetry.addLine("======= FLYWHEEL =======");
+
+        telemetry.addData("Flywheel Enabled", flywheelEnabled);
+
+        telemetry.addData(
+                "Flywheel Mode",
+                tagDetected ? "AUTOMATIC" : "HOLDING LAST SPEED"
+        );
+
+        telemetry.addData(
+                "Target Velocity",
+                "%.0f ticks/sec",
+                flywheelTargetVelocity
+        );
+
+        telemetry.addData(
+                "Actual Velocity",
+                "%.1f ticks/sec",
+                actualFlywheelVelocity
+        );
+
+        telemetry.addData(
+                "Distance In Rumble Range",
+                distanceInRange
+        );
+
+        telemetry.addLine("======= FLYWHEEL CALIBRATION =======");
+
+        telemetry.addData("110 cm", "1400 ticks/sec");
+        telemetry.addData("130 cm", "1410 ticks/sec");
+
+        telemetry.addLine("======= FLYWHEEL PIDF =======");
+
+        telemetry.addData("P", FLYWHEEL_P);
+        telemetry.addData("I", FLYWHEEL_I);
+        telemetry.addData("D", FLYWHEEL_D);
+        telemetry.addData("F", FLYWHEEL_F);
+
+        telemetry.addLine("======= MECHANISMS =======");
+
+        telemetry.addData("Intake Power", "%.2f", intakePower);
+        telemetry.addData("Transfer Power", "%.2f", transferPower);
+
+        telemetry.addLine("======= ALIGNMENT TUNING =======");
+
+        telemetry.addData("Bearing Error", "%.2f degrees", error);
+        telemetry.addData("Bearing P Gain", "%.5f", kP);
+        telemetry.addData("Bearing D Gain", "%.5f", kD);
+        telemetry.addData("Maximum Alignment Power", MAX_ALIGNMENT_POWER);
+
+        telemetry.addData(
+                "Step Size",
+                "%.4f",
+                stepSizes[stepIndex]
+        );
+
+        telemetry.update();
+    }
+
+    //---------------- FLYWHEEL SPEED INTERPOLATION ----------------
+
+    private double calculateFlywheelSpeed(double distance) {
+
+        if (distance <= MIN_DISTANCE) {
+            return MIN_FLYWHEEL_SPEED;
+        }
+
+        if (distance >= MAX_DISTANCE) {
+            return MAX_FLYWHEEL_SPEED;
+        }
+
+        double ratio =
+                (distance - MIN_DISTANCE) /
+                        (MAX_DISTANCE - MIN_DISTANCE);
+
+        return MIN_FLYWHEEL_SPEED +
+                ratio * (MAX_FLYWHEEL_SPEED - MIN_FLYWHEEL_SPEED);
+    }
+
+    //---------------- STOP ----------------
+
+    @Override
+    public void stop() {
+
+        if (intake != null) {
+            intake.setPower(0);
+        }
+
+        if (transferServo1 != null) {
+            transferServo1.setPower(0);
+        }
+
+        if (transferServo2 != null) {
+            transferServo2.setPower(0);
+        }
+
+        if (flywheel != null) {
+            flywheel.setVelocity(0);
+        }
+
+        drive.stop();
+
+        aprilTag1.stop();
+    }
+}
